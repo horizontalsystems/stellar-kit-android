@@ -461,6 +461,38 @@ class SignerTest {
     }
 
     @Test
+    fun signerThatChangesItsKeyAfterTheTransactionWasBuiltIsRefused() {
+        val other = KeyPair.random()
+        var reads = 0
+        // Shows the key of the account while the transaction is built and its own key afterwards
+        val signer = object : ISigner {
+            override val publicKey: ByteArray
+                get() = if (reads++ == 0) keyPair.publicKey else other.publicKey
+
+            override suspend fun sign(hash: ByteArray): ByteArray = other.sign(hash)
+        }
+
+        val error = errorOf { sender().send(signer, listOf(payment()), null) }
+
+        assertSame(StellarKit.SignError.InvalidPublicKey, error)
+        assertTrue(submitted.isEmpty())
+    }
+
+    @Test
+    fun transactionOfAnotherNetworkIsNotSigned() {
+        val transaction = makeTransaction(StellarNetwork.TESTNET)
+        var asked = 0
+        val signer = signer { hash -> asked++; keyPair.sign(hash) }
+
+        val error = errorOf { sender().send(signer, transaction) }
+
+        assertTrue("$error", error is IllegalArgumentException)
+        assertEquals(0, asked)
+        assertTrue(transaction.signatures.isEmpty())
+        assertTrue(submitted.isEmpty())
+    }
+
+    @Test
     fun keyPairWithoutPrivateKeyStillThrows() {
         val publicOnly = KeyPair.fromAccountId(keyPair.accountId)
         val transaction = makeTransaction()

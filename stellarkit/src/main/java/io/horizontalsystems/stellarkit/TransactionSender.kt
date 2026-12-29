@@ -47,10 +47,15 @@ internal class TransactionSender(
             transaction(accountId, operations, memo)
         }
 
-        return send(signer, transaction)
+        // The account the transaction was built for: a signer that shows another key by now is refused
+        return send(signer, transaction, accountId)
     }
 
     suspend fun send(signer: ISigner, transaction: Transaction, accountId: String? = null): String {
+        // The network is hashed with the transaction, so a signature for another network than the
+        // one this sender submits to would be refused there after the signer was asked for nothing
+        require(transaction.network == network) { "Transaction is built for another network" }
+
         TransactionSigner.sign(transaction, signer, accountId)
 
         // A send cancelled while the signer was asked is not submitted
