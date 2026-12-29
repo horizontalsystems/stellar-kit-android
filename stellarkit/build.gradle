@@ -46,6 +46,10 @@ android {
     kotlinOptions {
         jvmTarget = '1.8'
     }
+    testOptions {
+        // The kit logs through android.util.Log, which a JVM unit test has only as a stub
+        unitTests.returnDefaultValues = true
+    }
 }
 
 dependencies {

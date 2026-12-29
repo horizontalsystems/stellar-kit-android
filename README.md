@@ -95,24 +95,83 @@ stellarKit.stop()
 stellarKit.receiveAddress
 ```
 
+## Signing
+
+The kit never needs the secret seed or the private key of the account. Transactions are signed through an `ISigner`, which you implement on top of your key storage (keystore, hardware key, etc.):
+
+```kotlin
+interface ISigner {
+    val publicKey: ByteArray
+    suspend fun sign(hash: ByteArray): ByteArray
+}
+```
+
+* `publicKey` is the raw 32-byte ed25519 public key of the account. `StellarKit.accountId(publicKey)` converts it to the `G...` account id.
+* `sign(hash)` receives the 32-byte transaction hash (SHA-256 of the network id prefixed signature payload) and returns the raw 64-byte ed25519 signature over these bytes.
+
+The kit builds the transaction, computes the hash, and verifies the returned signature against `publicKey` before anything is returned or broadcast. A signature made by another key, over other bytes or of a wrong length is refused with `StellarKit.SignError` (`InvalidSignature`, `InvalidSignatureLength`, `InvalidPublicKey`). An exception thrown by the signer (e.g. `CancellationException`) is rethrown unchanged.
+
+```kotlin
+class MySigner(override val publicKey: ByteArray) : ISigner {
+    override suspend fun sign(hash: ByteArray): ByteArray {
+        // read the key from a secure storage, sign and return 64 bytes
+    }
+}
+```
+
+A kit that only signs through an `ISigner` can be created from the account id alone:
+
+```kotlin
+val stellarWallet = StellarWallet.WatchOnly(StellarKit.accountId(signer.publicKey))
+```
+
+The methods without an `ISigner`, which sign with the key of a `Seed` or `SecretKey` wallet, still work, but are deprecated.
+
 ## Sending Payments
+
+The signer given to a method of a kit instance must be the signer of the kit's account; another one is refused with `StellarKit.SignError.InvalidPublicKey`.
 
 ```kotlin
 // Send native asset
-stellarKit.sendNative("recipient_account_id", BigDecimal("10.0"), "optional memo")
+stellarKit.sendNative("recipient_account_id", BigDecimal("10.0"), "optional memo", signer)
 
 // If the recipient account does not exist you can create it
-stellarKit.createAccount("new_account_id", BigDecimal("1.0"), "Welcome!")
+stellarKit.createAccount("new_account_id", BigDecimal("1.0"), "Welcome!", signer)
 
 // Send custom asset
-stellarKit.sendAsset("ASSET_CODE:ISSUER_ACCOUNT_ID", "recipient_account_id", BigDecimal("5.0"), "optional memo")
+stellarKit.sendAsset("ASSET_CODE:ISSUER_ACCOUNT_ID", "recipient_account_id", BigDecimal("5.0"), "optional memo", signer)
+```
+
+Without a kit instance, any list of operations can be sent from the signer's account:
+
+```kotlin
+val txId = StellarKit.send(
+    operations = listOf(paymentOperation),
+    memo = Memo.text("memo_here"),
+    signer = signer,
+    testNet = false
+)
+```
+
+## Sign or Send an Existing Transaction Envelope
+
+For transactions built elsewhere (swaps, WalletConnect), pass the base64 XDR envelope:
+
+```kotlin
+val signedEnvelope = StellarKit.sign(transactionEnvelope = xdr, signer = signer)
+
+val txId = StellarKit.send(transactionEnvelope = xdr, signer = signer)
+
+// or, for the account and the network of a kit instance
+val signedEnvelope = stellarKit.signTransaction(xdr, signer)
+val txId = stellarKit.sendTransaction(xdr, signer)
 ```
 
 ## Asset Management
 
 ```kotlin
 // Enable a custom asset
-stellarKit.enableAsset("ASSET_CODE:ISSUER_ACCOUNT_ID", "optional memo")
+stellarKit.enableAsset("ASSET_CODE:ISSUER_ACCOUNT_ID", "optional memo", signer)
 
 // Check if asset is enabled
 val isEnabled = stellarKit.isAssetEnabled(StellarAsset.Asset("ASSET_CODE", "ISSUER_ACCOUNT_ID"))

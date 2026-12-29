@@ -13,6 +13,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.stellar.sdk.Asset
 import org.stellar.sdk.AssetTypeNative
 import org.stellar.sdk.ChangeTrustAsset
@@ -20,7 +21,6 @@ import org.stellar.sdk.KeyPair
 import org.stellar.sdk.Memo
 import org.stellar.sdk.Server
 import org.stellar.sdk.Transaction
-import org.stellar.sdk.TransactionBuilder
 import org.stellar.sdk.exception.BadRequestException
 import org.stellar.sdk.operations.ChangeTrustOperation
 import org.stellar.sdk.operations.CreateAccountOperation
@@ -40,6 +40,7 @@ class StellarKit(
 
     private val server = getServer(network)
     private val accountId = keyPair.accountId
+    private val sender = TransactionSender(server, stellarNetwork)
     private val balancesManager = BalancesManager(
         server,
         db.balanceDao(),
@@ -118,23 +119,53 @@ class StellarKit(
         ).awaitAll()
     }
 
+    // The methods that take an [ISigner] sign for the account of the kit: a signer of another
+    // account is refused with [SignError.InvalidPublicKey] before the network or the signer is asked.
+
+    suspend fun sendNative(recipient: String, amount: BigDecimal, memo: String?, signer: ISigner): String {
+        return sendTransaction(memo, signer) { paymentOperation(AssetTypeNative(), recipient, amount) }
+    }
+
+    suspend fun sendAsset(assetId: String, recipient: String, amount: BigDecimal, memo: String?, signer: ISigner): String {
+        return sendTransaction(memo, signer) { paymentOperation(Asset.create(assetId), recipient, amount) }
+    }
+
+    suspend fun createAccount(accountId: String, startingBalance: BigDecimal, memo: String?, signer: ISigner): String {
+        return sendTransaction(memo, signer) { createAccountOperation(accountId, startingBalance) }
+    }
+
+    suspend fun enableAsset(assetId: String, memo: String?, signer: ISigner): String {
+        return sendTransaction(memo, signer) { changeTrustOperation(Asset.create(assetId)) }
+    }
+
+    suspend fun sendTransaction(transactionEnvelope: String, signer: ISigner): String {
+        TransactionSigner.check(signer, accountId)
+
+        return sender.send(signer, sender.transaction(transactionEnvelope), accountId)
+    }
+
+    suspend fun signTransaction(transactionEnvelope: String, signer: ISigner): String {
+        TransactionSigner.check(signer, accountId)
+        val transaction = Transaction.fromEnvelopeXdr(transactionEnvelope, stellarNetwork)
+
+        TransactionSigner.sign(transaction, signer, accountId)
+
+        return transaction.toEnvelopeXdrBase64()
+    }
+
+    @Deprecated("Use sendNative(recipient, amount, memo, signer) with an ISigner, so that the secret seed is not handed to the kit")
     fun sendNative(recipient: String, amount: BigDecimal, memo: String?): String {
-        return payment(AssetTypeNative(), recipient, amount, memo)
+        return sendTransaction(paymentOperation(AssetTypeNative(), recipient, amount), memo)
     }
 
+    @Deprecated("Use sendAsset(assetId, recipient, amount, memo, signer) with an ISigner, so that the secret seed is not handed to the kit")
     fun sendAsset(assetId: String, recipient: String, amount: BigDecimal, memo: String?): String {
-        return payment(Asset.create(assetId), recipient, amount, memo)
+        return sendTransaction(paymentOperation(Asset.create(assetId), recipient, amount), memo)
     }
 
+    @Deprecated("Use createAccount(accountId, startingBalance, memo, signer) with an ISigner, so that the secret seed is not handed to the kit")
     fun createAccount(accountId: String, startingBalance: BigDecimal, memo: String?): String {
-        val destination = KeyPair.fromAccountId(accountId)
-
-        val createAccountOperation = CreateAccountOperation.builder()
-            .destination(destination.accountId)
-            .startingBalance(startingBalance)
-            .build()
-
-        return sendTransaction(createAccountOperation, memo)
+        return sendTransaction(createAccountOperation(accountId, startingBalance), memo)
     }
 
     fun validateEnablingAsset() {
@@ -151,8 +182,9 @@ class StellarKit(
         }
     }
 
+    @Deprecated("Use enableAsset(assetId, memo, signer) with an ISigner, so that the secret seed is not handed to the kit")
     fun enableAsset(assetId: String, memo: String?) {
-        changeTrust(Asset.create(assetId), memo)
+        sendTransaction(changeTrustOperation(Asset.create(assetId)), memo)
     }
 
     fun isAssetEnabled(asset: StellarAsset.Asset) = isAssetEnabled(asset, accountId)
@@ -165,18 +197,25 @@ class StellarKit(
         return balancesManager.getAll().map { it.asset }.filterIsInstance<StellarAsset.Asset>()
     }
 
-    private fun changeTrust(asset: Asset, memo: String?) {
+    private fun createAccountOperation(accountId: String, startingBalance: BigDecimal): CreateAccountOperation {
+        val destination = KeyPair.fromAccountId(accountId)
+
+        return CreateAccountOperation.builder()
+            .destination(destination.accountId)
+            .startingBalance(startingBalance)
+            .build()
+    }
+
+    private fun changeTrustOperation(asset: Asset): ChangeTrustOperation {
         val defaultLimit = BigDecimal("922337203685.4775807") // max int64(922337203685.4775807)
 
-        val changeTrustOperation = ChangeTrustOperation.builder()
+        return ChangeTrustOperation.builder()
             .asset(ChangeTrustAsset(asset))
             .limit(defaultLimit)
             .build()
-
-        sendTransaction(changeTrustOperation, memo)
     }
 
-    private fun payment(asset: Asset, recipient: String, amount: BigDecimal, memo: String?): String {
+    private fun paymentOperation(asset: Asset, recipient: String, amount: BigDecimal): PaymentOperation {
         val destination = KeyPair.fromAccountId(recipient)
 
         // First, check to make sure that the destination account exists.
@@ -185,60 +224,53 @@ class StellarKit(
         // It will throw HttpResponseException if account does not exist or there was another error.
         server.accounts().account(destination.accountId)
 
-        val paymentOperation = PaymentOperation.builder()
+        return PaymentOperation.builder()
             .destination(destination.accountId)
             .asset(asset)
             .amount(amount)
             .build()
-
-        return sendTransaction(paymentOperation, memo)
     }
 
     private fun sendTransaction(operation: org.stellar.sdk.operations.Operation, memo: String?): String {
         if (!keyPair.canSign()) throw WalletError.WatchOnly
 
-        val sourceAccount = server.accounts().account(accountId)
-
-        val transactionBuilder = TransactionBuilder(sourceAccount, stellarNetwork)
-            .addOperation(operation)
-            .setTimeout(180)
-            .setBaseFee(Transaction.MIN_BASE_FEE)
-
-        memo?.let {
-            transactionBuilder.addMemo(Memo.text(memo))
-        }
-
-        return sendTransaction(transactionBuilder.build())
-    }
-
-    // Returns the hash Horizon reports for the submitted transaction.
-    private fun sendTransaction(transaction: Transaction): String {
-        if (!keyPair.canSign()) throw WalletError.WatchOnly
-
-        transaction.sign(keyPair)
-
-        try {
-            val response = server.submitTransaction(transaction)
-            Log.e("AAA", "Success! $response")
-            return response.hash
-        } catch (e: Exception) {
-            Log.e("AAA", "Something went wrong!", e)
-            throw e
-        }
-    }
-
-    fun sendTransaction(transactionEnvelope: String): String {
-        val transaction = Transaction.fromEnvelopeXdr(transactionEnvelope, stellarNetwork)
-        check(transaction is Transaction)
+        val transaction = sender.transaction(accountId, listOf(operation), memo?.let { Memo.text(it) })
 
         return sendTransaction(transaction)
     }
 
+    private fun sendTransaction(transaction: Transaction): String {
+        if (!keyPair.canSign()) throw WalletError.WatchOnly
+
+        return sender.send(keyPair, transaction)
+    }
+
+    // [operation] may ask the network, so it is built off the caller's thread.
+    private suspend fun sendTransaction(
+        memo: String?,
+        signer: ISigner,
+        operation: () -> org.stellar.sdk.operations.Operation,
+    ): String {
+        TransactionSigner.check(signer, accountId)
+
+        val transaction = withContext(Dispatchers.IO) {
+            sender.transaction(accountId, listOf(operation()), memo?.let { Memo.text(it) })
+        }
+
+        return sender.send(signer, transaction, accountId)
+    }
+
+    @Deprecated("Use sendTransaction(transactionEnvelope, signer) with an ISigner, so that the secret seed is not handed to the kit")
+    fun sendTransaction(transactionEnvelope: String): String {
+        return sendTransaction(sender.transaction(transactionEnvelope))
+    }
+
+    @Deprecated("Use signTransaction(transactionEnvelope, signer) with an ISigner, so that the secret seed is not handed to the kit")
     fun signTransaction(transactionEnvelope: String): String {
         val transaction = Transaction.fromEnvelopeXdr(transactionEnvelope, stellarNetwork)
         if (!keyPair.canSign()) throw WalletError.WatchOnly
 
-        transaction.sign(keyPair)
+        TransactionSigner.sign(transaction, keyPair)
 
         return transaction.toEnvelopeXdrBase64()
     }
@@ -267,6 +299,12 @@ class StellarKit(
         data object WatchOnly : WalletError()
     }
 
+    sealed class SignError : Error() {
+        data object InvalidPublicKey : SignError()
+        data object InvalidSignatureLength : SignError()
+        data object InvalidSignature : SignError()
+    }
+
     companion object {
         fun getInstance(
             stellarWallet: StellarWallet,
@@ -289,6 +327,49 @@ class StellarKit(
             is StellarWallet.Seed -> KeyPair.fromBip39Seed(stellarWallet.seed, 0)
             is StellarWallet.WatchOnly -> KeyPair.fromAccountId(stellarWallet.addressStr)
             is StellarWallet.SecretKey -> KeyPair.fromSecretSeed(stellarWallet.secretSeed)
+        }
+
+        /** The `G...` account id of a raw 32-byte ed25519 public key. */
+        fun accountId(publicKey: ByteArray): String {
+            return TransactionSigner.publicKey(publicKey).accountId
+        }
+
+        /**
+         * Builds a transaction of [operations] from the signer's account, signs it through
+         * [signer] and submits it. Returns the hash Horizon reports.
+         */
+        suspend fun send(
+            operations: List<org.stellar.sdk.operations.Operation>,
+            memo: Memo = Memo.none(),
+            signer: ISigner,
+            testNet: Boolean = false,
+        ): String {
+            return sender(testNet) { it.send(signer, operations, memo) }
+        }
+
+        suspend fun send(transaction: Transaction, signer: ISigner, testNet: Boolean = false): String {
+            return sender(testNet) { it.send(signer, transaction) }
+        }
+
+        suspend fun send(transactionEnvelope: String, signer: ISigner, testNet: Boolean = false): String {
+            return sender(testNet) { it.send(signer, it.transaction(transactionEnvelope)) }
+        }
+
+        /** Adds the signer's signature to the envelope and returns it, submitting nothing. */
+        suspend fun sign(transactionEnvelope: String, signer: ISigner, testNet: Boolean = false): String {
+            val transaction = Transaction.fromEnvelopeXdr(transactionEnvelope, TransactionSigner.network(testNet))
+
+            TransactionSigner.sign(transaction, signer)
+
+            return transaction.toEnvelopeXdrBase64()
+        }
+
+        private suspend fun <T> sender(testNet: Boolean, block: suspend (TransactionSender) -> T): T {
+            val network = if (testNet) Network.TestNet else Network.MainNet
+
+            return getServer(network).use { server ->
+                block(TransactionSender(server, network.toStellarNetwork()))
+            }
         }
 
         fun validateAddress(address: String) {
